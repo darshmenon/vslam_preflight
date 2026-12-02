@@ -19,8 +19,18 @@ python3 -m vslam_preflight lost-log launch.log
 
 `lost-log` counts `Tracking LOST` lines, `tracker stopped publishing map->odom` lines and the longest consecutive run. Exit code 1 means a problem was found.
 
-## Tested on
-Synthetic yaml, images and a synthetic bag (12 tests). On real files from one Gazebo ORB-SLAM3 run: the stale 1280x960 settings file is flagged (size, focal length and principal point), the fixed 640x480 one is clean, and the log of the failed run reports 144 `Tracking LOST` and 148 `tracker stopped publishing map->odom` lines.
+## Tested with rosnav
+Real data is the settings files and logs of one Gazebo ORB-SLAM3 RGB-D run in the rosnav project; everything else is synthetic.
+
+| Input (real) | What it found |
+|---|---|
+| Stale settings file, 1280x960, fx 640 (camera is 640x480, fx 320) | `SIZE_MISMATCH`, `FOCAL_MISMATCH` fx and fy (100% off), `CENTER_MISMATCH` cx and cy |
+| Fixed settings file, 640x480, fx 320 | clean |
+| IMU settings file, fx 432.5 | `FOCAL_MISMATCH` (35% off) against rosnav's 90 degree camera; may be right for another camera |
+| `orb.log` of the failed run | 144 `Tracking LOST` lines, 11 in a row; FAIL |
+| `launch.log` of the same run | 148 `tracker stopped publishing map->odom` lines; FAIL |
+
+Synthetic only: the depth-units check, the texture check and the whole bag path (12 unit tests, one synthetic rosbag2). There is no real camera bag to run them on, so those checks have not been tested on real images. The files above are one run in one simulator.
 
 ## Limits
 - Not a tracker: it does not run ORB-SLAM3 or judge map quality (see slam_score for that).
