@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vslam_preflight"
+version = "0.1.0"
+description = "Pre-flight and tracking-loss checks for visual SLAM: intrinsics vs camera_info, depth units, texture, lost-tracking counts"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.8"
+dependencies = ["numpy", "pyyaml"]
+
+[project.scripts]
+vslam_preflight = "vslam_preflight.cli:main"
+
+[tool.setuptools]
+packages = ["vslam_preflight"]
