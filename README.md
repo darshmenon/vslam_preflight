@@ -30,13 +30,26 @@ Real data is the settings files and logs of one Gazebo ORB-SLAM3 RGB-D run in th
 | `orb.log` of the failed run | 144 `Tracking LOST` lines, 11 in a row; FAIL |
 | `launch.log` of the same run | 148 `tracker stopped publishing map->odom` lines; FAIL |
 
+Tested on: 2026-12-20, real frames from the TUM RGB-D `freiburg1_xyz` sequence (CC BY 4.0, 640x480, depth stored with 5000 units per metre): intrinsics from its published calibration passed, a wrong image size was caught, and the texture check counted 2300-10900 FAST corners on three frames. The depth check warned on the correct factor 5000 (fixed: 5000 is now accepted) and cannot tell 1000 from 5000 when both give a plausible median depth (5.3 m vs 1.07 m). Image files only, not a rosbag.
+
 Synthetic only: the depth-units check, the texture check and the whole bag path (12 unit tests, one synthetic rosbag2). There is no real camera bag to run them on, so those checks have not been tested on real images. The files above are one run in one simulator.
 
 ## Limits
 - Not a tracker: it does not run ORB-SLAM3 or judge map quality (see slam_score for that).
 - The corner count is a plain FAST segment test without non-max suppression, not ORB-SLAM3's exact extractor.
-- Reads the first camera image of a bag only; lighting or texture changes later in the run are not seen.
-- Distortion coefficients are not checked.
+- Texture, blur and exposure are checked on up to 8 colour frames spread over the bag, not every frame. Timing uses header stamps (frame gaps, colour-to-depth offset); thresholds are starting points.
+- The blur and exposure check (`BLURRY_OR_FLAT`, `TOO_DARK`, `TOO_BRIGHT`) uses fixed starting thresholds that have not been tuned on real cameras.
+- Distortion coefficients are compared (k1 k2 p1 p2 k3, plumb_bob order only); the distortion model name is not checked.
 - Tested on Humble; the bag reader needs `rosbag2_py`, the checks themselves need only numpy and pyyaml.
 
 Apache-2.0.
+
+## Works well with
+
+| Repo | How |
+|---|---|
+| [slam_doctor](https://github.com/darshmenon/slam_doctor) | live check |
+| [percept_doctor](https://github.com/darshmenon/percept_doctor) | camera health |
+| [rosnav](https://github.com/darshmenon/rosnav) | RTAB-Map and ORB-SLAM3 |
+
+More robotics tools and stacks: [github.com/darshmenon](https://github.com/darshmenon?tab=repositories). If this helps you, a star on the repos you use is appreciated.

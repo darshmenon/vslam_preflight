@@ -68,3 +68,52 @@ def test_load_orb_yaml_header(tmp_path):
     p.write_text('%YAML:1.0\n\nCamera.fx: 320.0  # comment\nCamera.width: 640\nDepthMapFactor: 1.0\n')
     c = load_orb_yaml(str(p))
     assert c['Camera.fx'] == 320.0 and c['Camera.width'] == 640
+
+
+def test_tum_depth_factor_5000_is_not_odd():
+    # TUM RGB-D stores 16-bit depth with 5000 units per metre (found on real fr1/xyz frames)
+    depth = np.full((4, 4), 5333, np.uint16)
+    assert check_depth({'DepthMapFactor': 5000.0}, '16UC1', depth) == []
+    assert check_depth({'DepthMapFactor': 700.0}, '16UC1', depth)[0][1] == 'DEPTH_FACTOR_ODD'
+
+
+def test_distortion_mismatch():
+    from vslam_preflight.core import check_distortion
+    assert check_distortion({'Camera.k1': 0.1}, [0.1, 0, 0, 0, 0]) == []
+    assert check_distortion({}, [0, 0, 0, 0, 0]) == []
+    f = check_distortion({'Camera.k1': 0.0}, [0.3, 0, 0, 0, 0])
+    assert f and f[0][1] == 'DISTORTION_MISMATCH'
+
+
+def test_blur_and_exposure():
+    from vslam_preflight.core import check_blur_exposure
+    rng = np.random.default_rng(0)
+    sharp = rng.integers(0, 255, (60, 80)).astype(float)
+    assert check_blur_exposure(sharp)[1] == []
+    codes = [f[1] for f in check_blur_exposure(np.full((60, 80), 10.0))[1]]
+    assert 'BLURRY_OR_FLAT' in codes and 'TOO_DARK' in codes
+    assert 'TOO_BRIGHT' in [f[1] for f in check_blur_exposure(np.full((60, 80), 250.0))[1]]
+
+
+def test_timing_gap_and_sync():
+    from vslam_preflight.core import check_timing
+    t = np.arange(0, 3, 0.1)
+    stats, f = check_timing(t, t + 0.001)
+    assert f == [] and abs(stats['rate_hz'] - 10) < 0.5
+    gap = np.concatenate([t, t[-1] + 2 + np.arange(0, 1, 0.1)])
+    assert 'FRAME_GAP' in [x[1] for x in check_timing(gap)[1]]
+    assert 'RGBD_SYNC' in [x[1] for x in check_timing(t[::5], t[::5] + 0.2)[1]]
+    assert check_timing([0, 1])[1][0][1] == 'FEW_FRAMES'
+
+
+def test_json_report_keeps_old_keys_and_adds_shared_schema(capsys):
+    import json
+    from vslam_preflight.cli import _report
+    rc = _report([('ERROR', 'MAP_ODOM_GAP', 'stopped'), ('WARN', 'LOW_TEXTURE', 'few corners')], as_json=True)
+    out = json.loads(capsys.readouterr().out)
+    assert rc == 1 and out['exit_code'] == 1 and out['status'] == 'error'
+    assert out['schema_version'] == 1 and out['tool'] == 'vslam_preflight' and out['version']
+    assert [(f['level'], f['code'], f['message'], f['severity'], f['evidence']) for f in out['findings']] == [
+        ('ERROR', 'MAP_ODOM_GAP', 'stopped', 'error', {}), ('WARN', 'LOW_TEXTURE', 'few corners', 'warn', {})]
+    assert _report([], as_json=True) == 0
+    assert json.loads(capsys.readouterr().out)['status'] == 'ok'

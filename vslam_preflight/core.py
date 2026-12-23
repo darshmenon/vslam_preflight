@@ -55,12 +55,22 @@ def check_intrinsics(cfg, cam, rel_tol=0.05, center_tol=0.02):
     return out
 
 
+def check_distortion(cfg, d, tol=0.02):
+    """Compare yaml k1,k2,p1,p2,k3 (ORB-SLAM3 'Camera.k1' or 'Camera1.k1') with CameraInfo D (plumb_bob order k1 k2 t1 t2 k3).
+    A missing yaml key counts as 0. Returns a list of (level, code, message)."""
+    names = ('k1', 'k2', 'p1', 'p2', 'k3')
+    y = [float(next((cfg[p + n] for p in ('Camera.', 'Camera1.') if p + n in cfg), 0.0)) for n in names]
+    c = [float(v) for v in list(d)[:5]] + [0.0] * (5 - len(list(d)[:5]))
+    bad = [f"{n}: yaml {a:.4f} vs camera_info {b:.4f}" for n, a, b in zip(names, y, c) if abs(a - b) > tol]
+    return [('WARN', 'DISTORTION_MISMATCH', '; '.join(bad))] if bad else []
+
+
 def check_depth(cfg, encoding, depth=None):
     """DepthMapFactor must turn the depth image into metres: 16UC1 is millimetres (factor 1000), 32FC1 is metres (1)."""
     factor = float(cfg.get('DepthMapFactor', 1.0))
     out = []
     enc = encoding.upper()
-    if enc in ('16UC1', 'MONO16') and abs(factor - 1000.0) > 1e-6 and abs(factor - 1.0) > 1e-6:
+    if enc in ('16UC1', 'MONO16') and abs(factor - 1000.0) > 1e-6 and abs(factor - 1.0) > 1e-6 and abs(factor - 5000.0) > 1e-6:  # 5000 = TUM RGB-D
         out.append(('WARN', 'DEPTH_FACTOR_ODD', f'16UC1 depth normally needs DepthMapFactor 1000, yaml has {factor:g}'))
     elif enc in ('16UC1', 'MONO16') and abs(factor - 1.0) < 1e-6:
         out.append(('ERROR', 'DEPTH_FACTOR_UNITS', 'depth is 16UC1 (millimetres) but DepthMapFactor is 1: every depth is 1000x too far'))
@@ -147,3 +157,74 @@ def parse_lost_log(text):
 def max_gap(stamps):
     s = np.sort(np.asarray(stamps, float))
     return float(np.max(np.diff(s))) if len(s) > 1 else float('inf')
+
+
+def lost_events(text):
+    """Line numbers of 'Tracking LOST' lines and of 'stopped publishing map->odom' lines: (lost, nopub, total_lines)."""
+    lost, nopub = [], []
+    lines = text.splitlines()
+    for i, line in enumerate(lines, 1):
+        if _NOPUB.search(line):
+            nopub.append(i)
+        elif _LOST.search(line):
+            lost.append(i)
+    return lost, nopub, len(lines)
+
+
+def plot_lost(text, path, title='tracking loss along the log'):
+    """PNG: cumulative LOST and map->odom-stopped counts against log line number, with a tick per event."""
+    import matplotlib
+    matplotlib.use('Agg')
+    import matplotlib.pyplot as plt
+    lost, nopub, n = lost_events(text)
+    fig, ax = plt.subplots(figsize=(8, 3))
+    for ev, c, lab in ((lost, '#d62728', "'Tracking LOST'"), (nopub, '#ff7f0e', "'stopped publishing map->odom'")):
+        if ev:
+            ax.step(ev, range(1, len(ev) + 1), where='post', c=c, label=f'{lab} ({len(ev)})')
+            ax.plot(ev, [0] * len(ev), '|', c=c, ms=12)
+    ax.set_xlim(0, max(n, 1)); ax.set_xlabel('log line'); ax.set_ylabel('cumulative events')
+    ax.set_title(title)
+    if lost or nopub:
+        ax.legend(fontsize=8, loc='upper left')
+    fig.tight_layout(); fig.savefig(path, dpi=110); plt.close(fig)
+
+
+def check_blur_exposure(gray, blur_min=50.0, dark_max=40.0, bright_min=215.0):
+    """Blur (variance of a 4-neighbour Laplacian) and exposure (mean grey level) of one grayscale image.
+    Returns (stats, findings). Thresholds are starting points, not tuned on real cameras."""
+    g = np.asarray(gray, float)
+    lap = g[1:-1, :-2] + g[1:-1, 2:] + g[:-2, 1:-1] + g[2:, 1:-1] - 4 * g[1:-1, 1:-1]
+    var, mean = float(lap.var()), float(g.mean())
+    out = []
+    if var < blur_min:
+        out.append(('WARN', 'BLURRY_OR_FLAT', f'Laplacian variance {var:.1f} (< {blur_min:g}): image is blurred or has almost no detail'))
+    if mean < dark_max:
+        out.append(('WARN', 'TOO_DARK', f'mean grey level {mean:.0f} (< {dark_max:g})'))
+    elif mean > bright_min:
+        out.append(('WARN', 'TOO_BRIGHT', f'mean grey level {mean:.0f} (> {bright_min:g})'))
+    return dict(laplacian_var=var, mean_gray=mean), out
+
+
+def check_timing(rgb_stamps, depth_stamps=(), gap_factor=3.0, max_offset=0.05):
+    """Frame timing from header stamps in seconds. Returns (stats, findings): rate, longest gap, and the median
+    offset from each colour frame to the nearest depth frame (RGB-D sync)."""
+    r = np.sort(np.asarray(rgb_stamps, float))
+    out, stats = [], {}
+    if len(r) < 3:
+        return stats, [('WARN', 'FEW_FRAMES', f'only {len(r)} colour frames in the bag; timing not checked')]
+    dt = np.diff(r)
+    med = float(np.median(dt))
+    stats.update(rate_hz=1.0 / med if med > 0 else float('inf'), longest_gap_s=float(dt.max()))
+    if med <= 0:
+        out.append(('ERROR', 'DUPLICATE_STAMPS', 'colour frames share timestamps'))
+    elif dt.max() > gap_factor * med:
+        out.append(('WARN', 'FRAME_GAP', f'colour frames stop for {dt.max():.2f} s (median step {med * 1000:.0f} ms): dropped frames break tracking'))
+    d = np.sort(np.asarray(depth_stamps, float))
+    if len(d):
+        idx = np.clip(np.searchsorted(d, r), 1, len(d) - 1) if len(d) > 1 else np.zeros(len(r), int)
+        near = np.minimum(np.abs(r - d[idx]), np.abs(r - d[np.maximum(idx - 1, 0)])) if len(d) > 1 else np.abs(r - d[0])
+        off = float(np.median(near))
+        stats['rgb_depth_offset_s'] = off
+        if off > max_offset:
+            out.append(('WARN', 'RGBD_SYNC', f'median offset between colour and nearest depth frame is {off * 1000:.0f} ms (> {max_offset * 1000:.0f} ms): not synchronised'))
+    return stats, out
