@@ -137,3 +137,95 @@ def test_orb_check_without_opencv_is_none(monkeypatch):
     real = builtins.__import__
     monkeypatch.setattr(builtins, '__import__', lambda n, *a, **k: (_ for _ in ()).throw(ImportError()) if n == 'cv2' else real(n, *a, **k))
     assert check_orb(np.zeros((10, 10))) == (None, [])
+
+
+# --- stereo, IMU, encoding, distortion model, jitter, profiles ---
+from vslam_preflight import (check_baseline, check_color_encoding, check_distortion_model, check_imu,  # noqa: E402
+                             check_rate_jitter, check_rectified, check_stereo_sync)
+
+
+def test_distortion_model_count_and_type():
+    assert check_distortion_model({}, 'plumb_bob', [0] * 5) == []
+    assert codes(check_distortion_model({}, 'plumb_bob', [0] * 4)) == ['DISTORTION_MODEL']
+    assert codes(check_distortion_model({}, 'equidistant', [0] * 4)) == []
+    assert codes(check_distortion_model({}, 'weird', [0] * 5)) == ['DISTORTION_MODEL']
+    assert codes(check_distortion_model({'Camera.type': 'KannalaBrandt8'}, 'plumb_bob', [0.1] * 5)) == ['DISTORTION_MODEL']
+    assert codes(check_distortion_model({'Camera.type': 'PinHole'}, 'fisheye', [0] * 4)) == ['DISTORTION_MODEL']
+    assert check_distortion_model({'Camera.type': 'PinHole'}, '', []) == []
+
+
+def test_color_encoding_profiles():
+    assert check_color_encoding('rgb8', 'cuvslam') == []
+    assert check_color_encoding('bgr8', 'orbslam3') == []
+    f = check_color_encoding('bgr8', 'cuvslam')
+    assert codes(f) == ['IMAGE_ENCODING'] and f[0][0] == 'ERROR'
+    assert check_color_encoding('bayer_rggb8', 'orbslam3')[0][0] == 'WARN'
+
+
+def test_rate_jitter():
+    steady = np.arange(0, 3, 1 / 30)
+    assert check_rate_jitter(steady)[1] == []
+    slow = np.arange(0, 6, 0.5)
+    assert 'LOW_FPS' in codes(check_rate_jitter(slow)[1])
+    rng = np.random.default_rng(1)
+    shaky = np.cumsum(rng.choice([0.01, 0.06], 80))
+    assert 'JITTER' in codes(check_rate_jitter(shaky)[1])
+    assert check_rate_jitter([0, 1])[1] == []
+
+
+def test_stereo_sync_uses_profile():
+    l = np.arange(0, 3, 1 / 30)
+    assert check_stereo_sync(l, l + 0.001, 'cuvslam')[1] == []
+    off = check_stereo_sync(l, l + 0.02, 'cuvslam')            # 20 ms > 0.5 / 30 s = 16.7 ms
+    assert codes(off[1]) == ['STEREO_SYNC']
+    assert check_stereo_sync(l, l + 0.02, 'orbslam3')[1] == []  # 20 ms < 33 ms
+
+
+def test_baseline_vs_yaml():
+    p = [400.0, 0, 320, -40.0, 0, 400, 240, 0, 0, 0, 1, 0]      # baseline 0.1 m, bf 40
+    assert check_baseline({'Camera.bf': 40.0}, p) == []
+    assert check_baseline({'Stereo.b': 0.1}, p) == []
+    assert codes(check_baseline({'Camera.bf': 20.0}, p)) == ['BASELINE_MISMATCH']
+    assert codes(check_baseline({}, p)) == ['YAML_MISSING']
+    assert codes(check_baseline({'Camera.bf': 40.0}, [400.0, 0, 320, 0.0])) == ['NO_BASELINE']
+
+
+def test_rectified():
+    assert check_rectified([1, 0, 0, 0, 1, 0, 0, 0, 1]) == []
+    assert check_rectified([0] * 9) == []                       # unset
+    assert codes(check_rectified([0.99, 0.1, 0, -0.1, 0.99, 0, 0, 0, 1])) == ['NOT_RECTIFIED']
+
+
+def test_imu():
+    ok = np.arange(0, 2, 0.005)                                 # 200 Hz
+    assert check_imu(ok, 200)[1] == []
+    assert 'IMU_RATE_MISMATCH' in codes(check_imu(ok, 400)[1])
+    assert 'LOW_IMU_RATE' in codes(check_imu(np.arange(0, 2, 0.05))[1])
+    gap = np.concatenate([ok[:100], ok[100:] + 0.5])
+    assert 'IMU_GAP' in codes(check_imu(gap)[1])
+    assert codes(check_imu([0, 1])[1]) == ['FEW_IMU']
+
+
+def test_html_report():
+    from vslam_preflight.report import render
+    h = render([('ERROR', 'SIZE_MISMATCH', 'yaml 1280x960 <bad>'), ('WARN', 'LOW_TEXTURE', 'few corners')], {'colour frame rate': '30.0 Hz'})
+    assert 'Do not start yet: 1 error(s), 1 warning(s)' in h and 'Fix: Copy Camera.width' in h
+    assert '&lt;bad&gt;' in h and '<bad>' not in h and '30.0 Hz' in h
+    assert 'All checks passed' in render([])
+
+
+def test_loss_windows_and_causes():
+    from vslam_preflight.core import explain_loss, loss_windows
+    mo = [0, 1, 2, 3, 8, 9]
+    assert loss_windows(mo, 1.0) == [(3.0, 8.0)]
+    fs = np.arange(0, 9, 0.1)
+    good = [(t, 800, 300.0, 120.0) for t in np.arange(0, 9, 0.3)]
+    w = (3.0, 8.0)
+    assert explain_loss(w, good, fs)[0] == 'CAUSE_NOT_INPUT'
+    assert explain_loss(w, [(t, 800, 300.0, 20.0) for t in np.arange(0, 9, 0.3)], fs)[0] == 'CAUSE_TOO_DARK'
+    assert explain_loss(w, [(t, 800, 300.0, 240.0) for t in np.arange(0, 9, 0.3)], fs)[0] == 'CAUSE_TOO_BRIGHT'
+    assert explain_loss(w, [(t, 800, 10.0, 120.0) for t in np.arange(0, 9, 0.3)], fs)[0] == 'CAUSE_BLUR'
+    assert explain_loss(w, [(t, 20, 300.0, 120.0) for t in np.arange(0, 9, 0.3)], fs)[0] == 'CAUSE_LOW_TEXTURE'
+    stalled = np.concatenate([np.arange(0, 2.5, 0.1), np.arange(4.0, 9, 0.1)])      # frames stop just before the loss
+    assert explain_loss(w, good, stalled)[0] == 'CAUSE_FRAMES_STOPPED'
+    assert explain_loss(w, [], fs)[0] == 'CAUSE_UNKNOWN'

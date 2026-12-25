@@ -257,3 +257,176 @@ def check_timing(rgb_stamps, depth_stamps=(), gap_factor=3.0, max_offset=0.05):
         if off > max_offset:
             out.append(('WARN', 'RGBD_SYNC', f'median offset between colour and nearest depth frame is {off * 1000:.0f} ms (> {max_offset * 1000:.0f} ms): not synchronised'))
     return stats, out
+
+
+# What each backend wants from its inputs (starting points taken from the backends' own docs and source).
+PROFILES = {
+    'orbslam3': dict(encodings=('MONO8', 'RGB8', 'BGR8', 'BGRA8', 'RGBA8'), sync_frac=1.0, min_fps=15.0),
+    'cuvslam': dict(encodings=('MONO8', 'RGB8'), sync_frac=0.5, min_fps=15.0),     # sync threshold < 0.5/fps
+    'rtabmap': dict(encodings=('MONO8', 'RGB8', 'BGR8', 'BGRA8', 'RGBA8'), sync_frac=1.0, min_fps=5.0),
+}
+
+# CameraInfo distortion_model -> number of coefficients the backend needs
+_DIST_COUNTS = {'plumb_bob': (5,), 'rational_polynomial': (8,), 'equidistant': (4,), 'fisheye': (4,)}
+
+
+def check_distortion_model(cfg, model, d):
+    """Distortion model name and coefficient count of CameraInfo, and the settings' camera model.
+    ORB-SLAM3 'Camera.type' PinHole needs plumb_bob (or empty D); KannalaBrandt8 needs equidistant/fisheye with 4 values."""
+    out = []
+    m = (model or '').lower()
+    n = len(list(d))
+    if m and m not in _DIST_COUNTS:
+        out.append(('WARN', 'DISTORTION_MODEL', f'distortion_model {model!r} is not one of {sorted(_DIST_COUNTS)}; the backend may refuse it'))
+    elif m and n and n not in _DIST_COUNTS[m]:
+        out.append(('ERROR', 'DISTORTION_MODEL', f'distortion_model {model} needs {_DIST_COUNTS[m][0]} coefficients but D has {n}'))
+    cam = str(cfg.get('Camera.type', cfg.get('Camera1.type', ''))).strip('"\' ').lower()
+    if cam in ('kannalabrandt8', 'fisheye') and m == 'plumb_bob' and n:
+        out.append(('ERROR', 'DISTORTION_MODEL', f'settings use {cam} (fisheye) but the camera publishes plumb_bob distortion'))
+    elif cam == 'pinhole' and m in ('equidistant', 'fisheye'):
+        out.append(('ERROR', 'DISTORTION_MODEL', f'settings use PinHole but the camera publishes {m} (fisheye) distortion'))
+    return out
+
+
+def check_color_encoding(encoding, profile='orbslam3'):
+    """Colour/mono image encoding against what the backend accepts (cuVSLAM: mono8 or rgb8 only)."""
+    ok = PROFILES[profile]['encodings']
+    if encoding.upper() not in ok:
+        return [('ERROR' if profile == 'cuvslam' else 'WARN', 'IMAGE_ENCODING',
+                 f'image encoding {encoding} is not accepted by {profile} (needs one of {", ".join(e.lower() for e in ok)})')]
+    return []
+
+
+def check_rate_jitter(stamps, profile='orbslam3', jitter_frac=0.25, label='colour'):
+    """Frame rate and timing jitter from header stamps. Returns (stats, findings).
+    LOW_FPS: median rate under the backend's minimum. JITTER: 95th percentile deviation of the frame step from the
+    median step above `jitter_frac` of the step."""
+    s = np.sort(np.asarray(stamps, float))
+    if len(s) < 5:
+        return {}, []
+    dt = np.diff(s)
+    med = float(np.median(dt))
+    if med <= 0:
+        return {}, []
+    rate = 1.0 / med
+    jit = float(np.percentile(np.abs(dt - med), 95))
+    out = []
+    mn = PROFILES[profile]['min_fps']
+    if rate < mn:
+        out.append(('WARN', 'LOW_FPS', f'{label} stream runs at {rate:.1f} Hz (< {mn:g} Hz for {profile}): fast motion will lose tracking'))
+    if jit > jitter_frac * med:
+        out.append(('WARN', 'JITTER', f'{label} frame step jitters by {jit * 1000:.0f} ms at the 95th percentile '
+                    f'(> {jitter_frac * 100:.0f}% of the {med * 1000:.0f} ms step)'))
+    return dict(rate_hz=rate, jitter_s=jit), out
+
+
+def check_stereo_sync(left_stamps, right_stamps, profile='orbslam3'):
+    """Median offset between each left frame and the nearest right frame, against sync_frac / fps of the backend
+    (cuVSLAM wants < 0.5 / fps). Frames are paired by index when both streams have the same count, else by nearest
+    stamp. Returns (stats, findings)."""
+    l = np.sort(np.asarray(left_stamps, float))
+    r = np.sort(np.asarray(right_stamps, float))
+    if len(l) < 3 or len(r) < 1:
+        return {}, []
+    if abs(len(l) - len(r)) <= 2:                       # same frame count: pair frame i with frame i (what a sync node sees)
+        n = min(len(l), len(r))
+        off = float(np.median(np.abs(l[:n] - r[:n])))
+    else:                                               # otherwise nearest right frame (half a step at most)
+        i = np.clip(np.searchsorted(r, l), 1, max(len(r) - 1, 1)) if len(r) > 1 else np.zeros(len(l), int)
+        near = np.minimum(np.abs(l - r[i]), np.abs(l - r[np.maximum(i - 1, 0)])) if len(r) > 1 else np.abs(l - r[0])
+        off = float(np.median(near))
+    med = float(np.median(np.diff(l)))
+    limit = PROFILES[profile]['sync_frac'] * med
+    out = []
+    if med > 0 and off > limit:
+        out.append(('WARN', 'STEREO_SYNC', f'left/right offset {off * 1000:.1f} ms (> {limit * 1000:.1f} ms = '
+                    f'{PROFILES[profile]["sync_frac"]:g} / fps for {profile}): stereo pair is not synchronised'))
+    return dict(stereo_offset_s=off), out
+
+
+def check_baseline(cfg, p_right, rel_tol=0.05):
+    """Stereo baseline. The right camera's CameraInfo P = [fx 0 cx Tx; ...] gives baseline = -Tx / fx, so bf = baseline * fx
+    = -Tx. Compare with the settings' Camera.bf (ORB-SLAM3) or Stereo.b * fx. Returns a list of findings."""
+    tx = float(p_right[3])
+    fx = float(p_right[0])
+    if fx == 0:
+        return []
+    if tx == 0:
+        return [('WARN', 'NO_BASELINE', 'right camera_info has P[3] = 0: baseline unknown (unrectified or wrong topic?)')]
+    bf = -tx
+    if 'Camera.bf' in cfg:
+        want = float(cfg['Camera.bf'])
+    elif 'Stereo.b' in cfg:
+        want = float(cfg['Stereo.b']) * fx
+    else:
+        return [('WARN', 'YAML_MISSING', 'settings file has no Camera.bf or Stereo.b; stereo baseline not compared')]
+    if abs(want - bf) > rel_tol * abs(bf):
+        return [('ERROR', 'BASELINE_MISMATCH', f'yaml baseline*fx {want:.2f} vs right camera_info {bf:.2f} '
+                 f'({100 * abs(want - bf) / abs(bf):.0f}% off; baseline {bf / fx:.3f} m): stereo depth will be scaled wrong')]
+    return []
+
+
+def check_rectified(r_matrix, tol=0.01):
+    """CameraInfo R (3x3, row-major). Not identity means the image still needs rectification, so a settings file that
+    assumes rectified images is wrong. Returns findings."""
+    r = np.asarray(r_matrix, float).reshape(-1)
+    if r.size != 9 or not r.any():
+        return []
+    if np.abs(r - np.eye(3).reshape(-1)).max() > tol:
+        return [('WARN', 'NOT_RECTIFIED', 'camera_info R is not identity: the stereo images are not rectified; '
+                 'rectify them first or give the backend the rectification')]
+    return []
+
+
+def check_imu(stamps, expected_hz=None, gap_factor=5.0):
+    """IMU rate, longest gap and stamp jitter. Returns (stats, findings)."""
+    s = np.sort(np.asarray(stamps, float))
+    if len(s) < 10:
+        return {}, [('WARN', 'FEW_IMU', f'only {len(s)} IMU messages in the bag; IMU timing not checked')]
+    dt = np.diff(s)
+    med = float(np.median(dt))
+    if med <= 0:
+        return {}, [('ERROR', 'DUPLICATE_STAMPS', 'IMU messages share timestamps')]
+    rate = 1.0 / med
+    stats = dict(imu_rate_hz=rate, imu_longest_gap_s=float(dt.max()))
+    out = []
+    if rate < 100:
+        out.append(('WARN', 'LOW_IMU_RATE', f'IMU runs at {rate:.0f} Hz (visual-inertial backends want 100 Hz or more)'))
+    if expected_hz and abs(rate - expected_hz) > 0.1 * expected_hz:
+        out.append(('WARN', 'IMU_RATE_MISMATCH', f'IMU runs at {rate:.0f} Hz but the settings say {expected_hz:g} Hz'))
+    if dt.max() > gap_factor * med:
+        out.append(('WARN', 'IMU_GAP', f'IMU stops for {dt.max() * 1000:.0f} ms (median step {med * 1000:.1f} ms)'))
+    return stats, out
+
+
+def loss_windows(mo_stamps, min_gap=1.0):
+    """(start, end) of every silence of map->odom longer than min_gap seconds."""
+    s = np.sort(np.asarray(mo_stamps, float))
+    return [(float(a), float(b)) for a, b in zip(s[:-1], s[1:]) if b - a > min_gap]
+
+
+def explain_loss(window, metrics, frame_stamps, lookback=2.0, corners_min=150, blur_min=50.0, dark_max=40.0, bright_min=215.0):
+    """Most likely input-side cause of one tracking loss.
+    window: (start, end) of the map->odom silence. metrics: list of (stamp, corners, laplacian_var, mean_grey) of colour frames.
+    frame_stamps: every colour frame stamp. Checks the frames in the `lookback` seconds before the loss, in this order:
+    frames stopped, too dark, too bright, blurred, too few corners. Returns (code, message)."""
+    a, b = window
+    fs = np.sort(np.asarray(frame_stamps, float))
+    if len(fs) > 3:
+        med = float(np.median(np.diff(fs)))
+        near = fs[(fs >= a - lookback) & (fs <= b)]
+        if med > 0 and (len(near) < 2 or np.diff(near).max() > 3 * med):
+            return 'CAUSE_FRAMES_STOPPED', f'colour frames stopped or stuttered around the loss (median step {med * 1000:.0f} ms)'
+    m = [x for x in metrics if a - lookback <= x[0] <= a + 0.5]
+    if not m:
+        return 'CAUSE_UNKNOWN', 'no sampled frames in the 2 s before the loss'
+    corners, blur, mean = (float(np.median([x[i] for x in m])) for i in (1, 2, 3))
+    if mean < dark_max:
+        return 'CAUSE_TOO_DARK', f'frames before the loss were dark (mean grey {mean:.0f})'
+    if mean > bright_min:
+        return 'CAUSE_TOO_BRIGHT', f'frames before the loss were over-exposed (mean grey {mean:.0f})'
+    if blur < blur_min:
+        return 'CAUSE_BLUR', f'frames before the loss were blurred or flat (Laplacian variance {blur:.0f})'
+    if corners < corners_min:
+        return 'CAUSE_LOW_TEXTURE', f'frames before the loss had few corners ({corners:.0f}); probably a blank wall'
+    return 'CAUSE_NOT_INPUT', 'the camera frames looked fine; look at the tracker (fast rotation, dynamic objects, map points)'
