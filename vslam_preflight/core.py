@@ -129,6 +129,35 @@ def check_features(gray, cfg=None, threshold=None, min_corners=300):
     return n, []
 
 
+def orb_count(gray, cfg=None):
+    """Keypoints found by OpenCV's ORB extractor, the closest stand-in for ORB-SLAM3's. Returns None when OpenCV is
+    not installed. Uses nFeatures, scaleFactor, nLevels and iniThFAST from the settings when present."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    c = cfg or {}
+    orb = cv2.ORB_create(nfeatures=int(c.get('ORBextractor.nFeatures', 1000)),
+                         scaleFactor=float(c.get('ORBextractor.scaleFactor', 1.2)),
+                         nlevels=int(c.get('ORBextractor.nLevels', 8)),
+                         fastThreshold=int(c.get('ORBextractor.iniThFAST', 20)))
+    g = np.clip(np.asarray(gray), 0, 255).astype(np.uint8)
+    return len(orb.detect(g, None))
+
+
+def check_orb(gray, cfg=None, min_keypoints=300):
+    """Compare the plain FAST count with OpenCV ORB on the same frame. Returns (orb_count or None, findings).
+    LOW_ORB: the ORB extractor finds fewer than min(nFeatures, min_keypoints) keypoints even though the FAST count may
+    look fine (the FAST count has no non-max suppression and no pyramid, so it can overstate usable features)."""
+    n = orb_count(gray, cfg)
+    if n is None:
+        return None, []
+    need = min(int((cfg or {}).get('ORBextractor.nFeatures', min_keypoints)), min_keypoints)
+    if n < need:
+        return n, [('WARN', 'LOW_ORB', f'OpenCV ORB finds {n} keypoints (< {need}); ORB-SLAM3 will have too few to track')]
+    return n, []
+
+
 _LOST = re.compile(r'Tracking LOST')
 _NOPUB = re.compile(r'stopped publishing map->odom|tracking lost\?', re.I)
 

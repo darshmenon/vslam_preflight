@@ -1,3 +1,4 @@
+import pytest
 import numpy as np
 
 from vslam_preflight import (check_depth, check_features, check_intrinsics, count_corners, load_orb_yaml, max_gap,
@@ -117,3 +118,22 @@ def test_json_report_keeps_old_keys_and_adds_shared_schema(capsys):
         ('ERROR', 'MAP_ODOM_GAP', 'stopped', 'error', {}), ('WARN', 'LOW_TEXTURE', 'few corners', 'warn', {})]
     assert _report([], as_json=True) == 0
     assert json.loads(capsys.readouterr().out)['status'] == 'ok'
+
+
+def test_orb_check_textured_vs_blank_frame():
+    pytest.importorskip('cv2')
+    from vslam_preflight.core import check_orb
+    rng = np.random.default_rng(0)
+    textured = np.kron(rng.integers(0, 255, (60, 80)), np.ones((8, 8)))      # blocky random texture: many corners
+    n, f = check_orb(textured, {'ORBextractor.nFeatures': 1000})
+    assert n > 300 and f == []
+    n, f = check_orb(np.full((480, 640), 128.0), {'ORBextractor.nFeatures': 1000})
+    assert n == 0 and f[0][1] == 'LOW_ORB'
+
+
+def test_orb_check_without_opencv_is_none(monkeypatch):
+    import builtins
+    from vslam_preflight.core import check_orb
+    real = builtins.__import__
+    monkeypatch.setattr(builtins, '__import__', lambda n, *a, **k: (_ for _ in ()).throw(ImportError()) if n == 'cv2' else real(n, *a, **k))
+    assert check_orb(np.zeros((10, 10))) == (None, [])

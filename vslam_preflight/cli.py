@@ -7,7 +7,7 @@ import sys
 
 import numpy as np
 
-from .core import check_blur_exposure, check_distortion, check_timing, check_depth, check_features, check_intrinsics, load_orb_yaml, max_gap, parse_lost_log
+from .core import check_blur_exposure, check_distortion, check_timing, check_depth, check_features, check_orb, check_intrinsics, load_orb_yaml, max_gap, parse_lost_log
 
 
 def _image_array(msg):
@@ -78,7 +78,7 @@ def cmd_check(a):
         findings += check_depth(cfg, depth.encoding, _image_array(depth))
     else:
         findings.append(('WARN', 'NO_DEPTH', 'no 16UC1/32FC1 image in the bag; depth units not checked'))
-    counts, worst = [], None
+    counts, worst, orb_counts, orb_findings = [], None, [], []
     for fr in (frames or ([rgb] if rgb is not None else [])):
         arr = _image_array(fr)
         if arr is None:
@@ -86,11 +86,22 @@ def cmd_check(a):
         gray = arr.mean(axis=2) if arr.ndim == 3 else arr
         n, f = check_features(gray, cfg)
         counts.append(n)
+        if a.orb:
+            on, of = check_orb(gray, cfg)
+            orb_counts.append(on)
+            orb_findings += of
         if worst is None or n < worst[0]:
             worst = (n, f, gray)
     if worst is not None:
         findings += worst[1]                                  # findings come from the frame with the fewest corners
         findings += check_blur_exposure(worst[2])[1]
+        if a.orb:
+            if orb_counts and orb_counts[0] is None:
+                findings.append(('WARN', 'NO_OPENCV', '--orb needs OpenCV (pip install opencv-python-headless); not compared'))
+            else:
+                findings += orb_findings[:1]                  # one finding is enough; the line below has every frame
+                if not a.json and orb_counts:
+                    print(f'OpenCV ORB keypoints over {len(orb_counts)} frame(s): min {min(orb_counts)}, max {max(orb_counts)}')
         if not a.json:
             print(f'FAST corners over {len(counts)} colour frame(s): min {min(counts)}, median {int(np.median(counts))}, max {max(counts)}')
     if rgb_t:
@@ -148,6 +159,7 @@ def main(argv=None):
     c.add_argument('--yaml', required=True)
     c.add_argument('--bag', required=True, help='rosbag2 with CameraInfo, a depth Image, a colour Image (and /tf)')
     c.add_argument('--max-gap', type=float, default=2.0, help='longest allowed map->odom gap (s)')
+    c.add_argument('--orb', action='store_true', help='also count keypoints with OpenCV ORB (optional dependency) and compare with the FAST count')
     c.add_argument('--json', action='store_true', help='print findings as one JSON line')
     l = sub.add_parser('lost-log', help='count tracking-loss lines in a launch or ORB log')
     l.add_argument('log')

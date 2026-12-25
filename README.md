@@ -14,7 +14,7 @@ python3 -m vslam_preflight lost-log launch.log
 
 - **Intrinsics:** `Camera.fx/fy/cx/cy/width/height` against `/camera_info` (size mismatch, focal length more than 5% off, principal point off by more than 2%).
 - **Depth units:** `16UC1` (millimetres) needs `DepthMapFactor` 1000, `32FC1` (metres) needs 1; also the median depth after the factor.
-- **Texture:** FAST-style corner count of the first colour image at the settings' `iniThFAST`; a low count warns that blank walls will lose tracking.
+- **Texture:** FAST-style corner count of the first colour image at the settings' `iniThFAST`; a low count warns that blank walls will lose tracking. With `--orb` (needs OpenCV, optional) the same frames are also run through OpenCV's ORB extractor using the settings' `nFeatures`, `scaleFactor`, `nLevels` and `iniThFAST`, and `LOW_ORB` warns when it finds too few keypoints. This is OpenCV's ORB, still not ORB-SLAM3's own extractor; the `--orb` path through a bag was not run here, only the function on synthetic images.
 - **map->odom gaps:** longest silence of the `map->odom` transform.
 
 `lost-log` counts `Tracking LOST` lines, `tracker stopped publishing map->odom` lines and the longest consecutive run. Exit code 1 means a problem was found.
