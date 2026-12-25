@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "vslam_preflight"
 version = "0.1.0"
 description = "Pre-flight and tracking-loss checks for visual SLAM: intrinsics vs camera_info, depth units, texture, lost-tracking counts"
-readme = "README.md"
+dynamic = ["readme"]
 license = { text = "Apache-2.0" }
 requires-python = ">=3.8"
 dependencies = ["numpy", "pyyaml"]
